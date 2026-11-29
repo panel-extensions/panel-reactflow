@@ -516,13 +516,104 @@ async function resolveChildView(viewInstance, childModel, isCancelled, maxTries 
   return null;
 }
 
+// Children that React Flow places itself: their size never changes the
+// layout of anything outside them.
+const FLOATING_CHILDREN = ["_views", "_node_editor_views", "_selected_editor", "_context_menu", "_value_popup"];
+
+function findGetter(obj, name) {
+  for (let proto = obj; proto != null; proto = Object.getPrototypeOf(proto)) {
+    const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+    if (descriptor?.get) {
+      return descriptor.get;
+    }
+  }
+  return null;
+}
+
+function makeLayoutRoot(childView) {
+  if (childView == null || childView._rfLayoutRoot || typeof childView._compute_layout !== "function") {
+    return;
+  }
+  childView._rfLayoutRoot = true;
+  childView.compute_layout = function () {
+    if (!this._was_built) {
+      return;
+    }
+    this.measure_layout();
+    this.update_bbox();
+    this._compute_layout();
+    this.after_layout();
+    this._layout_computed = true;
+  };
+  childView.invalidate_layout = function () {
+    this.update_layout();
+    this.compute_layout();
+  };
+}
+
+/**
+ * Bokeh lays out the whole page, from its root, whenever any view resizes,
+ * e.g. each widget of an editor as it mounts. With a view in every node that
+ * pass measures every node, so its cost grew with the graph. Node views and
+ * editors are made layout roots of their own instead, and the passes of the
+ * page skip them.
+ */
+function isolateFloatingLayouts(view) {
+  if (view == null) {
+    return;
+  }
+  if (!view._rfLayoutPatched) {
+    const layoutable = findGetter(view, "layoutable_views");
+    if (layoutable == null) {
+      return;
+    }
+    view._rfLayoutPatched = true;
+    Object.defineProperty(view, "layoutable_views", {
+      configurable: true,
+      get() {
+        return layoutable.call(this).filter((child) => !child._rfLayoutRoot);
+      },
+    });
+  }
+  for (const name of FLOATING_CHILDREN) {
+    const value = view.model?.data?.[name];
+    for (const childModel of Array.isArray(value) ? value : [value]) {
+      if (childModel != null) {
+        makeLayoutRoot(view.get_child_view?.(childModel));
+      }
+    }
+  }
+}
+
+function containsFigure(model) {
+  if (typeof model?.references !== "function") {
+    return true;
+  }
+  for (const ref of model.references()) {
+    if (isFigureModel(ref)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Inject the zoom compensating stylesheet into every Bokeh figure rendered
- * inside the node view with id `viewKey`. `onInject` runs before the first
- * injection so the wrapper's CSS variables can capture the current zoom.
+ * inside the node view `viewElement`, the element `get_child` returned for it.
+ * `onInject` runs before the first injection so the wrapper's CSS variables
+ * can capture the current zoom.
  */
-async function applyFigureStyles(viewKey, isCancelled, onInject) {
-  const found = globalThis.Bokeh?.index?.find_by_id?.(viewKey);
+async function applyFigureStyles(viewElement, isCancelled, onInject) {
+  const { model: rootModel, parent } = viewElement?.props || {};
+  // Walking the models is cheap and local, so views without a figure, the
+  // common case, skip looking up views altogether.
+  if (rootModel && !containsFigure(rootModel)) {
+    return;
+  }
+  // Bokeh.index.find_by_id searches every view on the page, which made each
+  // node cost time proportional to the size of the graph.
+  const rootView = rootModel ? parent?.get_child_view?.(rootModel) : null;
+  const found = rootView ? [rootView] : globalThis.Bokeh?.index?.find_by_id?.(viewElement?.key);
   const views = found ? [...found] : [];
   const visited = new Set();
 
@@ -709,7 +800,7 @@ function makeNodeComponent(typeName, typeSpec, editorMode, model, valuePopupTrig
         return undefined;
       }
       let cancelled = false;
-      applyFigureStyles(viewKey, () => cancelled, () => setFigureZoom(currentZoom(storeApi)))
+      applyFigureStyles(data.view, () => cancelled, () => setFigureZoom(currentZoom(storeApi)))
         .catch((error) => console.warn("[panel-reactflow] failed to style node figure", error));
       return () => {
         cancelled = true;
@@ -2331,6 +2422,7 @@ export function render({ model, view }) {
   const valuePopup = model.get_child("_value_popup");
   const selectedEditor = model.get_child("_selected_editor");
   const views = model.get_child("_views");
+  isolateFloatingLayouts(view);
   const nodeEditors = model.get_child("_node_editor_views");
   const [nodeEditorIds] = model.useState("_node_editor_ids");
   const nodeEditorsById = useMemo(() => {

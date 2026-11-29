@@ -1,5 +1,6 @@
 """Tests for ReactFlow model creation."""
 
+import panel as pn
 import param
 from panel.io.state import state
 from panel.pane import Markdown
@@ -132,6 +133,65 @@ def test_bokeh_children_initialize_for_object_views_and_editors(flow_model) -> N
     by_id = {node["id"]: node for node in model.data.nodes}
     assert by_id["n1"]["data"]["view_idx"] == 0
     assert by_id["n2"]["data"].get("view_idx") is None
+
+
+def test_node_instance_views_are_built_once(flow_model) -> None:
+    built = []
+
+    class CountingNode(Node):
+        def __panel__(self):
+            built.append(self.id)
+            return Markdown(f"View {self.id}")
+
+    flow = ReactFlow(editor_mode="side")
+    model = flow_model(flow)
+
+    flow.nodes = [CountingNode(id=f"n{i}", position={"x": i * 100, "y": 0}) for i in range(5)]
+    assert sorted(built) == [f"n{i}" for i in range(5)]
+    assert len(model.data._views) == 5
+
+    flow.add_node(CountingNode(id="n5", position={"x": 500, "y": 0}))
+    assert built.count("n5") == 1
+    assert len(model.data._views) == 6
+
+    flow._handle_msg({"type": "selection_changed", "nodes": ["n1"], "edges": []})
+    flow.patch_node_data("n2", {"value": 1})
+    assert len(built) == 6
+
+
+def test_node_views_are_searched_for_figures_once(flow_model, monkeypatch) -> None:
+    from bokeh.model import Model
+    from bokeh.plotting import figure
+
+    from panel_reactflow.base import BK_FIGURE_CSS
+
+    fig = figure(width=200, height=120)
+    fig.line([0, 1], [0, 1])
+    flow = ReactFlow(
+        nodes=[
+            {"id": "n1", "position": {"x": 0, "y": 0}, "data": {"a": 1}, "view": pn.pane.Bokeh(fig)},
+            {"id": "n2", "position": {"x": 300, "y": 0}, "data": {"a": 2}, "view": Markdown("Text")},
+        ],
+        editor_mode="side",
+    )
+    model = flow_model(flow)
+    figures = [m for m in model.data._views[0].references() if isinstance(m, type(fig))]
+    assert figures and all(BK_FIGURE_CSS in f.stylesheets for f in figures)
+
+    view_models = set(model.data._views)
+    searched = []
+    select = Model.select
+
+    def counting_select(self, selector):
+        if self in view_models:
+            searched.append(self)
+        return select(self, selector)
+
+    monkeypatch.setattr(Model, "select", counting_select)
+    flow._handle_msg({"type": "selection_changed", "nodes": ["n1"], "edges": []})
+    flow._handle_msg({"type": "selection_changed", "nodes": ["n2"], "edges": []})
+    assert model.data._selected_editor is not None
+    assert searched == []
 
 
 class _Config(param.Parameterized):

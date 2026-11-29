@@ -1913,6 +1913,79 @@ _DEEP_CANVASES = """el => {
 }"""
 
 
+_DEEP_STYLE_TEXT = """el => {
+  const texts = []
+  const walk = (node) => {
+    if (node.tagName === "STYLE") texts.push(node.textContent)
+    if (node.shadowRoot) walk(node.shadowRoot)
+    for (const child of node.children || []) walk(child)
+  }
+  walk(el)
+  return texts.join("\\n")
+}"""
+
+
+def test_figure_in_node_view_gets_zoom_stylesheet(page):
+    from bokeh.plotting import figure
+
+    fig = figure(width=200, height=120)
+    fig.line([0, 1, 2], [0, 1, 0])
+    flow = ReactFlow(
+        nodes=[
+            {"id": "n1", "label": "Plot", "position": {"x": 0, "y": 0}, "data": {}, "view": pn.Column(pn.pane.Bokeh(fig))},
+            {"id": "n2", "label": "Text", "position": {"x": 300, "y": 0}, "data": {}, "view": pn.pane.Markdown("TEXT-VIEW")},
+        ],
+        width=700,
+        height=400,
+    )
+    serve_component(page, flow)
+
+    plot = page.locator(".react-flow__node[data-id='n1'] .rf-node-view-wrapper")
+    wait_until(lambda: "--rf-inverse-zoom" in plot.evaluate(_DEEP_STYLE_TEXT), page, timeout=8000)
+    text = page.locator(".react-flow__node[data-id='n2'] .rf-node-view-wrapper")
+    expect(text).to_contain_text("TEXT-VIEW")
+    assert "--rf-inverse-zoom" not in text.evaluate(_DEEP_STYLE_TEXT)
+
+
+def test_opening_side_editor_does_not_lay_out_node_views(page):
+    class CardNode(Node):
+        def __panel__(self):
+            return pn.Column(pn.pane.Markdown(f"Card {self.id}"), pn.widgets.Button(label="Go"))
+
+        def editor(self, data, schema, *, id, type, on_patch):
+            return pn.Column(*(pn.widgets.TextInput(placeholder=f"Field {i}") for i in range(5)))
+
+    flow = ReactFlow(
+        nodes=[CardNode(id=f"n{i}", label=f"Node {i}", position={"x": 220 * (i % 4), "y": 160 * (i // 4)}) for i in range(8)],
+        editor_mode="side",
+        width=1000,
+        height=600,
+    )
+    serve_component(page, flow)
+    expect(page.locator(".react-flow__node .bk-panel-models-markup-HTML")).to_have_count(8)
+    page.wait_for_timeout(500)
+
+    ref = next(iter(flow._models))
+    view_ids = [model.id for model in flow._models[ref][0].data._views]
+    page.evaluate(
+        """(ids) => {
+          window.__nodeLayouts = 0
+          for (const id of ids) {
+            for (const view of Bokeh.index.find_by_id(id)) {
+              const update = view.update_bbox
+              view.update_bbox = function () { window.__nodeLayouts++; return update.call(this) }
+            }
+          }
+        }""",
+        view_ids,
+    )
+
+    _node_locator(page, "Node 0").locator(".rf-node-label").click()
+    expect(page.locator("input").nth(4)).to_be_visible()
+    page.wait_for_timeout(500)
+    assert page.evaluate("window.__nodeLayouts") == 0
+
+
 def test_adding_node_type_keeps_other_nodes_mounted(page):
     from bokeh.plotting import figure
 
