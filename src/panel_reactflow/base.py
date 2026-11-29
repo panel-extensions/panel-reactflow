@@ -873,6 +873,14 @@ class Node(param.Parameterized):
 
     def to_dict(self) -> dict[str, Any]:
         """Convert this node instance to a ReactFlow-compatible dictionary."""
+        payload = self._payload()
+        view = self.__panel__()
+        if view is not None:
+            payload["view"] = view
+        return payload
+
+    def _payload(self) -> dict[str, Any]:
+        """Return the node's dictionary without building its view."""
         data = dict(self.data or {})
         for name in self._data_param_names():
             data[name] = getattr(self, name)
@@ -892,9 +900,6 @@ class Node(param.Parameterized):
         if self.className is not None:
             payload["className"] = self.className
         payload.update(_optional_props(self))
-        view = self.__panel__()
-        if view is not None:
-            payload["view"] = view
         return payload
 
     def __panel__(self) -> Any | None:
@@ -1973,6 +1978,7 @@ class ReactFlow(ReactComponent):
         self._requested_node_editors: dict[str, None] = {}
         self._editor_data: dict[tuple[str, str], dict[str, Any]] = {}
         self._view_refs: list[int] = []
+        self._patched_view_models: weakref.WeakSet[UIElement] = weakref.WeakSet()
         self._editor_view_refs: list[int] = []
         self._patching_editor: tuple[str, str] | None = None
         self._selected_editor_source: Any = None
@@ -2139,8 +2145,10 @@ class ReactFlow(ReactComponent):
 
     @staticmethod
     def _node_payload(node: dict[str, Any] | NodeSpec | Node) -> dict[str, Any]:
+        # A Node's view is left out: building it is expensive and callers
+        # that need it go through the view cache.
         if isinstance(node, Node):
-            return node.to_dict()
+            return node._payload()
         if isinstance(node, NodeSpec):
             return node.to_dict()
         return dict(node)
@@ -2747,10 +2755,10 @@ class ReactFlow(ReactComponent):
 
         children: dict[str, list[UIElement] | UIElement | None] = {}
         old_models: list[UIElement] = []
-        views, view_models = self._get_child_model(views, doc, root, parent, comm)
-        self._patch_views(view_models)
+        views, old_view_models = self._get_child_model(views, doc, root, parent, comm)
+        self._patch_views(views)
         children["_views"] = views
-        old_models += view_models
+        old_models += old_view_models
 
         if self.editor_mode == "side":
             children["_node_editor_views"] = []
@@ -2778,7 +2786,13 @@ class ReactFlow(ReactComponent):
         return children, old_models
 
     def _patch_views(self, view_models: list[UIElement]) -> None:
+        # Every change to a child, e.g. selecting a node, re-renders all
+        # children, and searching every node's models each time made a
+        # selection cost time proportional to the graph.
         for model in view_models:
+            if model in self._patched_view_models:
+                continue
+            self._patched_view_models.add(model)
             for fig in model.select({"type": figure}):
                 if BK_FIGURE_CSS not in fig.stylesheets:
                     fig.stylesheets = fig.stylesheets + [BK_FIGURE_CSS]
@@ -2799,8 +2813,9 @@ class ReactFlow(ReactComponent):
             nodes = []
             view_idx = 0
             for node in params["nodes"]:
+                view = self._node_view(node) if isinstance(node, Node) else None
                 node = self._node_payload(node)
-                view = node.pop("view", None)
+                view = node.pop("view", view)
                 data = dict(node.get("data", {}))
                 if view is not None:
                     data["view_idx"] = view_idx
@@ -2967,6 +2982,10 @@ class ReactFlow(ReactComponent):
         """
         raw_node = self._coerce_node(node)
         payload = self._node_payload(raw_node)
+        if isinstance(raw_node, Node):
+            view = self._node_view(raw_node)
+            if view is not None:
+                payload["view"] = view
         payload.setdefault("type", "panel")
         payload.setdefault("data", {})
         payload.setdefault("position", {"x": 0.0, "y": 0.0})
