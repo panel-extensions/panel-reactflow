@@ -1,5 +1,13 @@
 # Release Notes
 
+## Version 0.6.1
+
+A performance release for graphs whose nodes render Panel views. Selecting a node, adding nodes and syncing a large graph no longer cost time proportional to the size of the graph, so such graphs stay responsive.
+
+### Bug fixes
+
+- **Large graphs with node views stay responsive**: views of unchanged nodes are no longer rebuilt or re-processed on every interaction, and the frontend does less work per render when a node is selected ([#102](https://github.com/panel-extensions/panel-reactflow/pull/102)).
+
 ## Version 0.6.0
 
 This release makes the graph model stricter and more robust. Adding
