@@ -2228,3 +2228,37 @@ def test_click_inside_inline_editor_does_not_emit_node_click(page):
     wait_until(lambda: len(clicks) >= 1, timeout=8000)
     time.sleep(0.5)
     assert [event["node_id"] for event in clicks] == ["n2"]
+
+
+def test_mounting_views_without_figures_does_not_poll_ready_state(page):
+    pmui = pytest.importorskip("panel_material_ui")
+    page.add_init_script(
+        """
+        window.__readyPolls = 0
+        const setTimeout_ = window.setTimeout
+        window.setTimeout = function (fn, delay, ...args) {
+          if (delay === 25) {
+            window.__readyPolls++
+          }
+          return setTimeout_.call(this, fn, delay, ...args)
+        }
+        """
+    )
+    flow = ReactFlow(
+        nodes=[
+            {
+                "id": f"n{i}",
+                "position": {"x": 220 * (i % 10), "y": 120 * (i // 10)},
+                "data": {},
+                "view": pn.Column(pn.pane.Markdown(f"Card {i}"), pmui.Button(label="Go")),
+            }
+            for i in range(60)
+        ],
+        width=1000,
+        height=600,
+    )
+    serve_component(page, flow)
+    expect(page.locator(".react-flow__node .bk-panel-models-markup-HTML")).to_have_count(60)
+    page.wait_for_timeout(500)
+
+    assert page.evaluate("window.__readyPolls") == 0
