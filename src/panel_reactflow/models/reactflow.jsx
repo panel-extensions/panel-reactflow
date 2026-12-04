@@ -2388,7 +2388,6 @@ function FlowInner({
 
 export function render({ model, view }) {
   const [readyViewMap, setReadyViewMap] = useState(() => new Map());
-  const readyCheckTimeoutsRef = useRef(new Map());
   const [pyNodes] = model.useState("nodes");
   const [nodeUpdateCount] = model.useState("_node_update_count");
   const [pyEdges] = model.useState("edges");
@@ -2529,59 +2528,50 @@ export function render({ model, view }) {
   }, [pyEdges, pyNodes, recovery]);
 
 
+  // Only views with a Bokeh figure use their ready state, to restyle the
+  // figure once it has rendered, so only those are tracked. Checking every
+  // view on every layout pass, each polling until it finished, fired
+  // thousands of timers and state updates while a large graph mounted.
   useEffect(() => {
-    const clearReadyCheckTimeouts = () => {
-      readyCheckTimeoutsRef.current.forEach((timeoutId) => clearTimeout(timeoutId));
-      readyCheckTimeoutsRef.current.clear();
-    };
+    let retryTimeout = null;
 
-    const setViewReadyState = (viewId, isReady) => {
-      setReadyViewMap((previousMap) => {
-        const previousReady = previousMap.get(viewId);
-        if (previousReady === isReady && previousMap.has(viewId)) {
-          return previousMap;
+    const checkReadyStates = () => {
+      retryTimeout = null;
+      const mounted = view._mounted.get("_views");
+      const updates = [];
+      let pending = false;
+      for (const childModel of view?.model?.data?._views || []) {
+        const viewId = childModel?.id;
+        if (!viewId || !containsFigure(childModel)) {
+          continue;
         }
-        const nextMap = new Map(previousMap);
-        nextMap.set(viewId, isReady);
-        return nextMap;
-      });
-    };
-
-    const checkViewReadyState = (childView) => {
-      const viewId = childView?.id;
-      if (!viewId) {
-        return;
+        const hasFinished = view.get_child_view(childModel)?.has_finished() ?? false;
+        updates.push([viewId, Boolean(mounted?.has(viewId)) && hasFinished]);
+        pending ||= !hasFinished;
       }
-
-      const isMounted = Boolean(view._mounted.get("_views")?.has(viewId));
-      const hasFinished = view.get_child_view(childView)?.has_finished() ?? false;//childView.has_finished();
-      const isReady = isMounted && hasFinished;
-
-      setViewReadyState(viewId, isReady);
-
-      if (hasFinished) {
-        const existingTimeoutId = readyCheckTimeoutsRef.current.get(viewId);
-        if (existingTimeoutId) {
-          clearTimeout(existingTimeoutId);
-          readyCheckTimeoutsRef.current.delete(viewId);
-        }
-        return;
+      if (updates.length) {
+        setReadyViewMap((previousMap) => {
+          let nextMap = previousMap;
+          for (const [viewId, isReady] of updates) {
+            if (nextMap.get(viewId) !== isReady || !nextMap.has(viewId)) {
+              if (nextMap === previousMap) {
+                nextMap = new Map(previousMap);
+              }
+              nextMap.set(viewId, isReady);
+            }
+          }
+          return nextMap;
+        });
       }
-
-      const existingTimeoutId = readyCheckTimeoutsRef.current.get(viewId);
-      if (existingTimeoutId) {
-        clearTimeout(existingTimeoutId);
+      if (pending && retryTimeout == null) {
+        retryTimeout = setTimeout(checkReadyStates, 25);
       }
-      const timeoutId = setTimeout(() => {
-        readyCheckTimeoutsRef.current.delete(viewId);
-        checkViewReadyState(childView);
-      }, 25);
-      readyCheckTimeoutsRef.current.set(viewId, timeoutId);
     };
 
     const handleAfterLayout = () => {
-      const childViews = view?.model?.data?._views || [];
-      childViews.forEach((childView) => checkViewReadyState(childView));
+      if (retryTimeout == null) {
+        checkReadyStates();
+      }
     };
 
     model.on("lifecycle:after_layout", handleAfterLayout);
@@ -2589,7 +2579,7 @@ export function render({ model, view }) {
 
     return () => {
       model.off("lifecycle:after_layout", handleAfterLayout);
-      clearReadyCheckTimeouts();
+      clearTimeout(retryTimeout);
     };
   }, [model, view]);
 
