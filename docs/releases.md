@@ -1,5 +1,13 @@
 # Release Notes
 
+## Version 0.6.2
+
+A small performance release for graphs whose nodes render Panel views.
+
+### Enhancements
+
+- **Less work while large graphs mount**: only node views that contain a Bokeh figure track their render state, with one batched update and one shared retry timer instead of a 25 ms timer per view. Mounting a 1000-node graph whose nodes render panel-material-ui widgets went from about 10,000 timer callbacks to 42 ([#104](https://github.com/panel-extensions/panel-reactflow/pull/104)).
+
 ## Version 0.6.1
 
 A performance release for graphs whose nodes render Panel views. Selecting a node, adding nodes and syncing a large graph no longer cost time proportional to the size of the graph, so such graphs stay responsive.
