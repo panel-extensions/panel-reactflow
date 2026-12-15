@@ -6,14 +6,40 @@ on:
       - main
     tags:
       - "*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish to cdn.holoviz.org, e.g. v0.6.2"
+        required: true
+        type: string
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      cdn: ${{ steps.cdn.outputs.path != '' }}
+      cdn-path: ${{ steps.cdn.outputs.path }}
     steps:
+      - name: Resolve the release tag
+        id: ref
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CDN_TAG: ${{ inputs.tag }}
+        run: |
+          if ! [[ "$CDN_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]]; then
+            echo "::error::Expected a release tag like v0.6.2, got ${CDN_TAG}"
+            exit 1
+          fi
+          if ! git ls-remote --exit-code "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "refs/tags/${CDN_TAG}" > /dev/null; then
+            echo "::error::Tag ${CDN_TAG} does not exist"
+            exit 1
+          fi
+          echo "ref=refs/tags/${CDN_TAG}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ steps.ref.outputs.ref }}
           fetch-depth: 0
+          persist-credentials: false
       - name: Set up pixi
         uses: prefix-dev/setup-pixi@d3f436a425481402e6a95a1d1fc10331c708cd9e # v0.10.2
         with:
@@ -22,15 +48,72 @@ jobs:
         run: pixi run -e build build-wheel
       - name: Check package
         run: pixi run -e build check-wheel
+      - name: Check out the CDN scripts
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Check release tag and wheel assets
+        id: cdn
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        env:
+          CDN_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          unzip -q dist/*.whl -d wheel
+          python3 ci/scripts/cdn.py check wheel >> "$GITHUB_OUTPUT"
+      - name: Upload CDN assets
+        if: steps.cdn.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cdn
+          path: wheel/panel_reactflow/dist/
+          if-no-files-found: error
       - name: Upload package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: artifact
           path: dist/*
 
+  publish_cdn:
+    name: Publish to CDN
+    if: needs.build.outputs.cdn == 'true'
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CDN_PATH: ${{ needs.build.outputs.cdn-path }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: cdn
+          path: cdn/
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+      - name: Upload versioned assets to S3
+        run: |
+          python3 ci/scripts/cdn.py types | while read -r ext mime; do
+            aws s3 cp cdn/ "s3://cdn.holoviz.org/panel-reactflow/${CDN_PATH}/" --recursive \
+              --exclude '*' --include "*.${ext}" --content-type "$mime" \
+              --cache-control 'public, max-age=31536000, immutable'
+          done
+      - name: Check published files and headers
+        run: python3 ci/scripts/cdn.py smoke cdn
+
   release:
     name: Publish package
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     needs: [build]
     runs-on: ubuntu-latest
     permissions:
