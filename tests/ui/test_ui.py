@@ -1378,6 +1378,7 @@ def test_delete_node_does_not_rerender_surviving_node_views(page):
     serve_component(page, flow)
 
     wait_until(lambda: view_a.render_count > 0 and view_b.render_count > 0 and view_c.render_count > 0, timeout=8000)
+    assert view_a._models
     b_count_before = view_b.render_count
     c_count_before = view_c.render_count
 
@@ -1387,6 +1388,7 @@ def test_delete_node_does_not_rerender_surviving_node_views(page):
 
     # Let any queued rerenders settle; surviving nodes should not rerender.
     page.wait_for_timeout(300)
+    assert not view_a._models
     assert view_b.render_count == b_count_before
     assert view_c.render_count == c_count_before
 

@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import weakref
+from collections import defaultdict, deque
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, is_dataclass
@@ -1926,6 +1927,8 @@ class ReactFlow(ReactComponent):
         doc="Delay in milliseconds before a hover inspection event is emitted.",
     )
 
+    _views = Children(default=[], doc="Panel viewables rendered inside nodes via view_idx.")
+    _node_editor_views = Children(default=[], doc="Node editor views, in the order of _node_editor_ids.")
     top_panel = Children(default=[], doc="Children rendered in a top-center panel.")
     bottom_panel = Children(default=[], doc="Children rendered in a bottom-center panel.")
     left_panel = Children(default=[], doc="Children rendered in a center-left panel.")
@@ -1933,15 +1936,13 @@ class ReactFlow(ReactComponent):
 
     # Internal view parameters
     _node_editors = param.Dict(default={}, doc="Per-node editors.", precedence=-1)
-    _node_editor_views = Children(default=[], doc="Node editor views, in the order of _node_editor_ids.")
     _node_editor_ids = param.List(default=[], doc="Ids of the nodes whose editors are in _node_editor_views.")
     _edge_editors = param.Dict(default={}, doc="Per-edge editors.", precedence=-1)
-    _selected_editor = Child(doc="Active editor for the selected node/edge in side mode.")
     _context_menu = Child(doc="Context menu component rendered on node right-click.")
     _context_menu_position = param.Dict(default=None, allow_None=True, doc="Screen position for the context menu overlay.")
     _value_popup = Child(doc="Popup component rendered on handle/edge click, e.g. via show_popup().")
     _value_popup_position = param.Dict(default=None, allow_None=True, doc="Screen position for the value popup overlay.")
-    _views = Children(default=[], doc="Panel viewables rendered inside nodes via view_idx.")
+    _selected_editor = Child(doc="Active editor for the selected node/edge in side mode.")
     _node_update_count = param.Integer(default=0, doc="Monotonic counter for normalized node updates.")
 
     _bundle = DIST_PATH / "panel-reactflow.bundle.js"
@@ -1977,9 +1978,9 @@ class ReactFlow(ReactComponent):
         self._editor_keys: dict[tuple[str, str], tuple[Any, ...]] = {}
         self._requested_node_editors: dict[str, None] = {}
         self._editor_data: dict[tuple[str, str], dict[str, Any]] = {}
-        self._view_refs: list[int] = []
+        self._view_sources: list[Any] = []
         self._patched_view_models: weakref.WeakSet[UIElement] = weakref.WeakSet()
-        self._editor_view_refs: list[int] = []
+        self._editor_view_sources: list[Any] = []
         self._patching_editor: tuple[str, str] | None = None
         self._selected_editor_source: Any = None
         # Normalize type specs before parent init so the frontend receives
@@ -1998,6 +1999,10 @@ class ReactFlow(ReactComponent):
         self._event_handlers: dict[str, list[Callable]] = {"*": []}
         self._connection_validators: list[Callable] = []
         with param.discard_events(self):
+            # Clones must derive their children from their own graph.
+            self._views = []
+            self._node_editor_views = []
+            self._node_editor_ids = []
             self._node_editors = {}
             self._edge_editors = {}
         # A single watcher handles every structural change: param deep
@@ -2684,13 +2689,12 @@ class ReactFlow(ReactComponent):
             node_ids = [node_id for node_id in self._requested_node_editors if node_id in self._node_index]
         else:
             node_ids = []
-        refs = [id(self._get_node_editor(node_id)) for node_id in node_ids]
-        if node_ids == self._node_editor_ids and refs == self._editor_view_refs:
+        editors = [self._get_node_editor(node_id) for node_id in node_ids]
+        if node_ids == self._node_editor_ids and self._same_items(editors, self._editor_view_sources):
             return
-        self._editor_view_refs = refs
-        with param.discard_events(self):
-            self._node_editor_ids = node_ids
-        self.param.trigger("_node_editor_ids", "_node_editor_views")
+        views = self._resolve_views(editors, self._editor_view_sources, self._node_editor_views)
+        self._editor_view_sources = editors
+        self.param.update(_node_editor_ids=node_ids, _node_editor_views=views)
 
     def _request_node_editor(self, node_id: str | None) -> None:
         if node_id is None or node_id in self._requested_node_editors or node_id not in self._node_index:
@@ -2746,43 +2750,17 @@ class ReactFlow(ReactComponent):
             return editor.__panel__()
         return pn.panel(editor)
 
+    def _resolve_views(self, sources: list[Any], previous: list[Any], views: list[Any]) -> list[Any]:
+        # __panel__ can return a fresh pane on every call. Reuse each occurrence
+        # of a source so adding or reordering nodes keeps existing models.
+        retained = defaultdict(deque)
+        for source, view in zip(previous, views, strict=True):
+            retained[id(source)].append(view)
+        return [matches.popleft() if (matches := retained.get(id(source))) else self._resolve_editor_view(source) for source in sources]
+
     def _get_children(self, data_model, doc, root, parent, comm) -> tuple[dict[str, list[UIElement] | UIElement | None], list[UIElement]]:
-        views = []
-        for node in self.nodes:
-            view = self._node_view(node)
-            if view is not None:
-                views.append(self._resolve_editor_view(view))
-
-        children: dict[str, list[UIElement] | UIElement | None] = {}
-        old_models: list[UIElement] = []
-        views, old_view_models = self._get_child_model(views, doc, root, parent, comm)
-        self._patch_views(views)
-        children["_views"] = views
-        old_models += old_view_models
-
-        if self.editor_mode == "side":
-            children["_node_editor_views"] = []
-        else:
-            node_editors = [self._resolve_editor_view(self._get_node_editor(node_id)) for node_id in self._node_editor_ids]
-            editor_models, editor_old = self._get_child_model(node_editors, doc, root, parent, comm)
-            children["_node_editor_views"] = editor_models
-            old_models += editor_old
-
-        for name in ("top_panel", "bottom_panel", "left_panel", "right_panel", "_context_menu", "_value_popup", "_selected_editor"):
-            panels = getattr(self, name, None)
-            if panels is None:
-                children[name] = None
-            elif isinstance(panels, list):
-                if panels:
-                    panel_models, panel_old = self._get_child_model(panels, doc, root, parent, comm)
-                    children[name] = panel_models
-                    old_models += panel_old
-                else:
-                    children[name] = []
-            else:
-                panel_models, panel_old = self._get_child_model([panels], doc, root, parent, comm)
-                children[name] = panel_models[0] if panel_models else None
-                old_models += panel_old
+        children, old_models = super()._get_children(data_model, doc, root, parent, comm)
+        self._patch_views(children["_views"])
         return children, old_models
 
     def _patch_views(self, view_models: list[UIElement]) -> None:
@@ -2798,13 +2776,12 @@ class ReactFlow(ReactComponent):
                     fig.stylesheets = fig.stylesheets + [BK_FIGURE_CSS]
 
     def _update_views(self) -> None:
-        self._node_view_cache = {node_id: cached for node_id, cached in self._node_view_cache.items() if node_id in self._node_index}
-        refs = [id(view) for view in map(self._node_view, self.nodes) if view is not None]
-        # Rebuilding the children is expensive, so only do it when the views
-        # themselves (or their order) changed.
-        if refs != self._view_refs:
-            self._view_refs = refs
-            self.param.trigger("_views")
+        self._node_view_cache = {node_id: cached for node_id, cached in self._node_view_cache.items() if cached[0] == id(self._node_index.get(node_id))}
+        sources = [view for view in map(self._node_view, self.nodes) if view is not None]
+        if not self._same_items(sources, self._view_sources):
+            views = self._resolve_views(sources, self._view_sources, self._views)
+            self._view_sources = sources
+            self._views = views
         self._node_update_count += 1
 
     def _process_param_change(self, params):
