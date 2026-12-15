@@ -1,5 +1,15 @@
 # Release Notes
 
+## Version 0.6.3
+
+A bug fix release. Node views are released when their nodes leave the graph, and the JavaScript bundle is now published to the CDN, so saved pages, Pyodide and notebooks without the Panel server extension can load ReactFlow.
+
+### Bug fixes
+
+- **Removed node views are released**: removing or replacing a node, or closing the canvas, now releases the node's view and its inline or toolbar editors in every document that rendered them, instead of leaving them attached. Adding a node also reuses the panes its neighbours already returned from `__panel__` rather than rebuilding them ([#106](https://github.com/panel-extensions/panel-reactflow/pull/106)).
+
+- **The bundle is published to the CDN**: panel-reactflow already pointed static saves, Pyodide and extension-less notebooks at `cdn.holoviz.org/panel-reactflow/v<version>/`, but nothing was uploaded there, so ReactFlow failed to load in those contexts. Each release tag now uploads the built assets to its own path ([#107](https://github.com/panel-extensions/panel-reactflow/pull/107)).
+
 ## Version 0.6.2
 
 A small performance release for graphs whose nodes render Panel views.
