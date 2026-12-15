@@ -10,7 +10,11 @@ from pathlib import Path
 
 import pytest
 import yaml
-from panel.io.resources import component_resource_path, extension_cdn_map, resolve_resource_cdn
+
+try:
+    from panel.io.resources import component_resource_path, extension_cdn_map, resolve_resource_cdn
+except ImportError:
+    pytest.skip("needs a Panel release with extension_cdn_map", allow_module_level=True)
 from panel.util import base_version
 
 from panel_reactflow import ReactFlow
