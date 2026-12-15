@@ -2,11 +2,14 @@
 
 import importlib.util
 import io
+import os
 import re
+import subprocess
 from http.client import HTTPMessage
 from pathlib import Path
 
 import pytest
+import yaml
 from panel.io.resources import component_resource_path, extension_cdn_map, resolve_resource_cdn
 from panel.util import base_version
 
@@ -69,18 +72,72 @@ def test_workflow_uploads_every_asset_type_to_the_checked_path():
     workflow = (ROOT / ".github" / "workflows" / "build.yml").read_text()
     assert "cdn.py types | while read -r ext mime" in workflow
     assert '"s3://cdn.holoviz.org/panel-reactflow/${CDN_PATH}/"' in workflow
+    assert f"--cache-control '{cdn.CACHE}'" in workflow
     assert "path: wheel/panel_reactflow/dist/" in workflow
 
 
-@pytest.mark.parametrize(
-    ("version", "path", "prerelease"),
-    [("1.2.3", "v1.2.3", "false"), ("1.2.3rc4", "v1.2.3", "true"), ("1.2.3a1", "v1.2.3", "true")],
-)
-def test_release_tag_matches_wheel(tmp_path, version, path, prerelease):
-    result = cdn.check(_wheel(tmp_path, version), f"v{version}")
-    assert result["path"] == path
-    assert result["prerelease"] == prerelease
-    assert ("immutable" in result["cache"]) == (prerelease == "false")
+def _build_steps():
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "build.yml").read_text())
+    return workflow["jobs"]["build"]["steps"]
+
+
+def _git(*args, cwd):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True, capture_output=True)
+
+
+def _resolve_tag(tmp_path, tag):
+    (step,) = [step for step in _build_steps() if step.get("id") == "ref"]
+    output = tmp_path / "output"
+    output.touch()
+    env = {
+        **os.environ,
+        "CDN_TAG": tag,
+        "GITHUB_SERVER_URL": str(tmp_path),
+        "GITHUB_REPOSITORY": "repo",
+        "GITHUB_OUTPUT": str(output),
+    }
+    result = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True, text=True)
+    return result, output.read_text()
+
+
+def test_dispatch_checks_out_the_resolved_tag_before_running_any_code():
+    steps = _build_steps()
+    assert steps[0]["id"] == "ref"
+    assert "uses" not in steps[0]
+    checkout = steps[1]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"]["ref"] == "${{ steps.ref.outputs.ref }}"
+    assert checkout["with"]["persist-credentials"] is False
+
+
+@pytest.fixture
+def remote(tmp_path):
+    repo = tmp_path / "repo.git"
+    repo.mkdir()
+    _git("init", "-q", cwd=repo)
+    _git("commit", "-q", "--allow-empty", "-m", "init", cwd=repo)
+    _git("branch", "v1.2.3", cwd=repo)
+    return repo
+
+
+def test_dispatch_resolves_the_tag_not_a_same_named_branch(tmp_path, remote):
+    _git("commit", "-q", "--allow-empty", "-m", "release", cwd=remote)
+    _git("tag", "v1.2.3", cwd=remote)
+    result, output = _resolve_tag(tmp_path, "v1.2.3")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output == "ref=refs/tags/v1.2.3\n"
+
+
+@pytest.mark.parametrize("tag", ["v1.2.3", "v1.2.4", "main", "v1.2.3; echo pwned", "refs/heads/v1.2.3"])
+def test_dispatch_rejects_tags_that_do_not_exist(tmp_path, remote, tag):
+    result, output = _resolve_tag(tmp_path, tag)
+    assert result.returncode != 0
+    assert output == ""
+
+
+@pytest.mark.parametrize("version", ["1.2.3", "1.2.3a1", "1.2.3b2", "1.2.3rc4"])
+def test_release_tag_maps_to_the_path_panel_requests(tmp_path, version):
+    assert cdn.check(_wheel(tmp_path, version), f"v{version}")["path"] == f"v{base_version(version)}"
 
 
 @pytest.mark.parametrize(
@@ -128,7 +185,7 @@ def test_smoke_checks_packaged_files_and_headers(tmp_path, monkeypatch, bad_head
         response.headers = HTTPMessage()
         response.headers["Content-Type"] = cdn.TYPES[path.suffix]
         response.headers["Access-Control-Allow-Origin"] = "*"
-        response.headers["Cache-Control"] = cdn.FINAL_CACHE
+        response.headers["Cache-Control"] = cdn.CACHE
         if bad_header:
             del response.headers[bad_header]
         return response
@@ -136,7 +193,7 @@ def test_smoke_checks_packaged_files_and_headers(tmp_path, monkeypatch, bad_head
     monkeypatch.setattr(cdn, "urlopen", fetch)
     if bad_header:
         with pytest.raises(ValueError, match=bad_header):
-            cdn.smoke(dist, "v1.2.3", cdn.FINAL_CACHE)
+            cdn.smoke(dist, "v1.2.3")
     else:
-        cdn.smoke(dist, "v1.2.3", cdn.FINAL_CACHE)
+        cdn.smoke(dist, "v1.2.3")
         assert set(fetched) == cdn.REQUIRED

@@ -22,8 +22,7 @@ REQUIRED = {
     "icons/gear.svg",
 }
 
-FINAL_CACHE = "public, max-age=31536000, immutable"
-PRERELEASE_CACHE = "public, max-age=300"
+CACHE = "public, max-age=31536000, immutable"
 
 
 def assets(dist: Path) -> set[str]:
@@ -32,31 +31,25 @@ def assets(dist: Path) -> set[str]:
 
 
 def check(wheel: Path, tag: str) -> dict[str, str]:
-    """Validate the tag against the wheel and return where and how its assets are published.
+    """Validate the tag against the wheel and return the CDN path its assets are published under.
 
-    ``panel_reactflow.base.CDN_BASE`` points at ``v{base_version}``, so a
-    pre-release shares the path of its final release.
+    ``panel_reactflow.base.CDN_BASE`` points at ``v{panel.util.base_version}``,
+    which keeps a/b/rc suffixes, so every release tag gets its own path.
     """
     (package,) = distributions(path=[str(wheel)])
     version = package.version
-    release = re.fullmatch(r"v(\d+\.\d+\.\d+)((?:a|b|rc)\d+)?", tag)
-    if not release or tag == "v0.0.0" or tag != f"v{version}":
+    if not re.fullmatch(r"v\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?", tag) or tag == "v0.0.0" or tag != f"v{version}":
         raise ValueError(f"Expected a release tag matching wheel version {version}, got {tag}")
     dist = wheel / "panel_reactflow" / "dist"
     files = {path.relative_to(dist).as_posix() for path in dist.rglob("*") if path.is_file()}
-    if unknown := files - assets(dist):
+    if unknown := {name for name in files if Path(name).suffix not in TYPES}:
         raise ValueError(f"Wheel dist has files the CDN upload skips: {sorted(unknown)}")
     if missing := REQUIRED - files:
         raise ValueError(f"Wheel dist is missing files Panel requests from the CDN: {sorted(missing)}")
-    prerelease = bool(release.group(2))
-    return {
-        "path": f"v{release.group(1)}",
-        "prerelease": str(prerelease).lower(),
-        "cache": PRERELEASE_CACHE if prerelease else FINAL_CACHE,
-    }
+    return {"path": tag}
 
 
-def smoke(dist: Path, path: str, cache: str) -> None:
+def smoke(dist: Path, path: str) -> None:
     """Fetch every uploaded file, checking the response a cross-origin app would get."""
     origin = "https://example.org"
     for name in sorted(assets(dist)):
@@ -69,8 +62,8 @@ def smoke(dist: Path, path: str, cache: str) -> None:
                 raise ValueError(f"{url}: unexpected Content-Type: {headers['Content-Type']}")
             if headers.get("Access-Control-Allow-Origin") not in ("*", origin):
                 raise ValueError(f"{url}: missing or invalid Access-Control-Allow-Origin")
-            if headers.get("Cache-Control") != cache:
-                raise ValueError(f"{url}: expected Cache-Control {cache!r}, got {headers.get('Cache-Control')!r}")
+            if headers.get("Cache-Control") != CACHE:
+                raise ValueError(f"{url}: expected Cache-Control {CACHE!r}, got {headers.get('Cache-Control')!r}")
 
 
 if __name__ == "__main__":
@@ -85,4 +78,4 @@ if __name__ == "__main__":
         for suffix, mime in TYPES.items():
             print(suffix.lstrip("."), mime)  # noqa: T201
     else:
-        smoke(args.directory, os.environ["CDN_PATH"], os.environ["CDN_CACHE"])
+        smoke(args.directory, os.environ["CDN_PATH"])
