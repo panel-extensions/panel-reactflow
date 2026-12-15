@@ -2,6 +2,8 @@
 
 import panel as pn
 import param
+import pytest
+from bokeh.document import Document
 from panel.io.state import state
 from panel.pane import Markdown
 from panel.viewable import Viewer
@@ -47,6 +49,67 @@ def test_view_idx_updates_on_remove_node(flow_model) -> None:
     remaining = {node["id"]: node for node in model.data.nodes}
     assert remaining["n2"]["data"]["view_idx"] == 0
     assert remaining["n3"]["data"].get("view_idx") is None
+
+
+def test_removed_node_view_released_in_each_document() -> None:
+    view = Markdown("Node view")
+    flow = ReactFlow(nodes=[{"id": "a", "position": {"x": 0, "y": 0}, "data": {}, "view": view}])
+    for doc in (Document(), Document()):
+        doc.add_root(flow.get_root(doc))
+    assert len(view._models) == 2
+
+    flow.nodes = []
+
+    assert not view._models
+
+
+def test_replaced_view_and_canvas_cleanup() -> None:
+    old, new = Markdown("Old"), Markdown("New")
+    flow = ReactFlow(nodes=[{"id": "a", "view": old}]).clone()
+    first, second = flow.get_root(Document()), flow.get_root(Document())
+
+    flow.nodes = [{"id": "a", "view": new}]
+
+    assert not old._models
+    assert set(new._models) == {first.id, second.id}
+    flow._cleanup(first)
+    assert set(new._models) == {second.id}
+    flow._cleanup(second)
+    assert not new._models
+
+
+def test_adding_and_removing_nodes_preserves_viewer_models(flow_model) -> None:
+    class NodeViewer(Viewer):
+        def __panel__(self):
+            return Markdown(self.name)
+
+    flow = ReactFlow(nodes=[{"id": "a", "view": NodeViewer(name="A")}])
+    model = flow_model(flow)
+    (first,) = model.data._views
+    flow.add_node({"id": "b", "view": NodeViewer(name="B")})
+    assert model.data._views[0] is first
+    second = model.data._views[1]
+
+    flow.remove_node("a")
+
+    assert model.data._views == [second]
+    assert model.data.nodes[0]["data"]["view_idx"] == 0
+
+
+@pytest.mark.parametrize("mode", ["toolbar", "node"])
+def test_removed_node_releases_editor(mode, flow_model) -> None:
+    editor = Markdown("Editor")
+    flow = ReactFlow(nodes=[{"id": "a"}], default_node_editor=lambda *args, **kwargs: editor, editor_mode=mode)
+    model = flow_model(flow)
+    if mode == "toolbar":
+        flow._handle_msg({"type": "editor_requested", "node_id": "a"})
+    assert len(editor._models) == 1
+
+    flow.remove_node("a")
+
+    assert not editor._models
+    assert model.data._node_editor_views == []
+    assert model.data._node_editor_ids == []
 
 
 def test_reactflow_add_node_with_viewer(document, comm) -> None:
