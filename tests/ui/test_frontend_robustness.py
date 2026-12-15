@@ -424,9 +424,11 @@ def test_a_view_arriving_after_its_node_is_shown(page):
     update_views = flow._update_views
     flow._update_views = lambda: setattr(flow, "_node_update_count", flow._node_update_count + 1)
     flow.add_node({"id": "b", "position": {"x": 300, "y": 0}, "label": "B", "data": {}, "view": pn.pane.Markdown("view b")})
-    expect(_node(page, "b")).to_be_visible()
-    page.wait_for_timeout(300)
-    flow._update_views = update_views
-    flow.param.trigger("_views")
+    node = _node(page, "b")
+    expect(node).to_be_visible()
+    view = node.get_by_text("view b")
+    expect(view).to_have_count(0)
 
-    expect(page.get_by_text("view b")).to_be_visible()
+    flow._update_views = update_views
+    flow._update_views()
+    expect(view).to_be_visible()

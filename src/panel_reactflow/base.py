@@ -2739,16 +2739,15 @@ class ReactFlow(ReactComponent):
         if editor is not None and editor is self._selected_editor_source:
             return
         self._selected_editor_source = editor
-        self._selected_editor = None if editor is None else self._resolve_editor_view(editor)
+        self._selected_editor = None if editor is None else self._resolve_view(editor)
 
     @staticmethod
-    def _resolve_editor_view(editor: Any) -> Any:
-        """Return a Panel viewable from an editor (class or plain object)."""
-        if editor is None:
+    def _resolve_view(source: Any) -> Any:
+        if source is None:
             return pn.pane.HTML("")
-        if hasattr(editor, "__panel__"):
-            return editor.__panel__()
-        return pn.panel(editor)
+        if hasattr(source, "__panel__"):
+            return source.__panel__()
+        return pn.panel(source)
 
     def _resolve_views(self, sources: list[Any], previous: list[Any], views: list[Any]) -> list[Any]:
         # __panel__ can return a fresh pane on every call. Reuse each occurrence
@@ -2756,7 +2755,7 @@ class ReactFlow(ReactComponent):
         retained = defaultdict(deque)
         for source, view in zip(previous, views, strict=True):
             retained[id(source)].append(view)
-        return [matches.popleft() if (matches := retained.get(id(source))) else self._resolve_editor_view(source) for source in sources]
+        return [matches.popleft() if (matches := retained.get(id(source))) else self._resolve_view(source) for source in sources]
 
     def _get_children(self, data_model, doc, root, parent, comm) -> tuple[dict[str, list[UIElement] | UIElement | None], list[UIElement]]:
         children, old_models = super()._get_children(data_model, doc, root, parent, comm)
