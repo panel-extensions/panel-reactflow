@@ -1258,6 +1258,50 @@ def test_deletes_edge(page, key):
     expect(page.locator(".react-flow__edge")).to_have_count(0)
 
 
+def _make_read_only_in_python_only(flow):
+    # The page still treats the flow as editable, as it does when ``editable``
+    # is turned off while one of its edits is on the way to Python.
+    with param.discard_events(flow):
+        flow.editable = False
+
+
+def test_refused_deletes_are_restored_in_the_browser(page):
+    flow = _make_flow()
+    serve_component(page, flow)
+    expect(page.locator(".react-flow__edge")).to_have_count(1)
+    _make_read_only_in_python_only(flow)
+
+    page.locator(".react-flow__edge-path").first.click(force=True)
+    page.keyboard.press("Delete")
+    page.wait_for_timeout(300)
+    expect(page.locator(".react-flow__edge")).to_have_count(1)
+
+    _node_locator(page, "Start").click(force=True)
+    page.keyboard.press("Delete")
+    page.wait_for_timeout(300)
+    expect(_node_locator(page, "Start")).to_have_count(1)
+    expect(page.locator(".react-flow__edge")).to_have_count(1)
+    assert [node["id"] for node in flow.nodes] == ["n1", "n2"]
+    assert [edge["id"] for edge in flow.edges] == ["e1"]
+
+
+def test_refused_move_is_undone_in_the_browser(page):
+    flow = _make_flow()
+    serve_component(page, flow)
+    node = _node_locator(page, "Start")
+    expect(node).to_have_count(1)
+    transform = node.evaluate("el => el.style.transform")
+    _make_read_only_in_python_only(flow)
+
+    node.click(force=True)
+    for _ in range(5):
+        page.keyboard.press("ArrowRight")
+    page.locator(".react-flow > div > .react-flow").click(force=True)
+
+    wait_until(lambda: node.evaluate("el => el.style.transform") == transform, timeout=8000)
+    assert flow.nodes[0]["position"] == {"x": 0, "y": 0}
+
+
 def test_python_remove_node_reindexes_views(page):
     nodes = [
         NodeSpec(
