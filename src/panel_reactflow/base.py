@@ -590,6 +590,11 @@ class EdgeType:
 # Top-level node fields that are only serialized when set.
 _OPTIONAL_NODE_PROPS = ("parentId", "extent", "expandParent", "hidden", "zIndex")
 
+# Browser messages that change the graph, emit an edit event or build an
+# editor. The page only sends them while the flow is editable, but any client
+# connected to the document can send custom messages, so Python checks again.
+_EDIT_MESSAGES = frozenset({"drop", "sync", "node_moved", "edge_added", "node_deleted", "edge_deleted", "group_toggled", "editor_requested"})
+
 
 # Height of a group's header, kept clear of its children by ``group_nodes``.
 GROUP_HEADER_HEIGHT = 32
@@ -3062,7 +3067,39 @@ class ReactFlow(ReactComponent):
         with hold():
             self._process_msg(msg)
 
+    def _refusal(self, msg: dict[str, Any]) -> str | None:
+        """Return why a browser message is not allowed, None if it is."""
+        msg_type = msg.get("type")
+        if msg_type in _EDIT_MESSAGES and not self.editable:
+            return "the flow is not editable"
+        if msg_type == "edge_added" and not self.enable_connect:
+            return "connecting is disabled"
+        if msg_type in ("node_deleted", "edge_deleted") and not self.enable_delete:
+            return "deleting is disabled"
+        if msg_type == "drop" and msg.get("drop_type") not in self.drop_types:
+            return f"drop type {msg.get('drop_type')!r} is not in drop_types"
+        return None
+
+    def _refuse_msg(self, msg: dict[str, Any], reason: str) -> None:
+        """Drop a browser message and undo what the page already applied."""
+        msg_type = msg.get("type")
+        _LOGGER.warning("panel-reactflow ignored a %r message from the browser: %s", msg_type, reason)
+        if msg_type == "edge_added":
+            edge = msg.get("edge")
+            if isinstance(edge, dict):
+                self._send_msg({"type": "edge_rejected", "edge_id": edge.get("id"), "reason": reason})
+        elif msg_type in ("sync", "node_moved", "node_deleted", "edge_deleted", "group_toggled"):
+            # The page may already show the change, e.g. when ``editable`` was
+            # turned off while the message was on its way.
+            self._send_msg({"type": "graph_resync"})
+
     def _process_msg(self, msg: dict[str, Any]) -> None:
+        if msg.get("type") == "selection_changed" and not self.selectable and (msg.get("nodes") or msg.get("edges")):
+            return
+        reason = self._refusal(msg)
+        if reason is not None:
+            self._refuse_msg(msg, reason)
+            return
         match msg.get("type"):
             case "connection_validation_requested":
                 self._validate_connection_request(msg)
