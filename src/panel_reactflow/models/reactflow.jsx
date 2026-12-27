@@ -1500,12 +1500,15 @@ function FlowInner({
   const edgesRef = useRef(edges);
   const hydrationFrameRef = useRef(null);
   const edgeHydrationFrameRef = useRef(null);
-  const lastHydrated = useRef({ nodeRevision: null, nodesSig: null, edgesSig: initialGraph.edgesSig, editable: null, nodeEditors: null, viewKeys: null });
+  const lastHydrated = useRef({ nodeRevision: null, nodesSig: null, edgesSig: initialGraph.edgesSig, editable: null, nodeEditors: null, viewKeys: null, nodeResync: 0, edgeResync: 0 });
   // The flags the view started from are the baseline, not a Python change.
   const lastPySelectedRef = useRef(new Map(
     (hydratedNodes || []).filter((n) => n && typeof n === "object").map((n) => [n.id, Boolean(n.selected)]),
   ));
   const lastViewportSig = useRef(null);
+  // Bumped when Python refuses an edit the page already applied, so the
+  // graph is hydrated from Python's nodes and edges again.
+  const [resyncCount, setResyncCount] = useState(0);
   const editableRef = useRef(editable);
   editableRef.current = editable;
   const { setViewport: setRfViewport, screenToFlowPosition, fitView, getInternalNode } = useReactFlow();
@@ -1707,6 +1710,10 @@ function FlowInner({
         setValidationResults(result);
         return;
       }
+      if (msg.type === "graph_resync") {
+        setResyncCount((count) => count + 1);
+        return;
+      }
       if (msg.type === "edge_rejected") {
         // Python refused a connection the browser already drew.
         setEdges((current) => current.filter((edge) => edge.id !== msg.edge_id));
@@ -1799,7 +1806,8 @@ function FlowInner({
       nodesSig === lastHydrated.current.nodesSig &&
       editable === lastHydrated.current.editable &&
       nodeEditors === lastHydrated.current.nodeEditors &&
-      viewKeys === lastHydrated.current.viewKeys
+      viewKeys === lastHydrated.current.viewKeys &&
+      resyncCount === lastHydrated.current.nodeResync
     ) {
       return;
     }
@@ -1867,15 +1875,17 @@ function FlowInner({
       lastHydrated.current.editable = editable;
       lastHydrated.current.nodeEditors = nodeEditors;
       lastHydrated.current.viewKeys = viewKeys;
+      lastHydrated.current.nodeResync = resyncCount;
       setHydratedRevision(nodeUpdateCount);
       hydrationFrameRef.current = null;
     });
-  }, [hydratedNodes, pyNodes, setNodes, views, nodeEditors, nodeUpdateCount, editable]);
+  }, [hydratedNodes, pyNodes, setNodes, views, nodeEditors, nodeUpdateCount, editable, resyncCount]);
 
   useEffect(() => {
     const edgesSig = signature(hydratedEdges);
-    if (edgesSig !== lastHydrated.current.edgesSig) {
+    if (edgesSig !== lastHydrated.current.edgesSig || resyncCount !== lastHydrated.current.edgeResync) {
       lastHydrated.current.edgesSig = edgesSig;
+      lastHydrated.current.edgeResync = resyncCount;
       if (edgeHydrationFrameRef.current !== null) {
         cancelAnimationFrame(edgeHydrationFrameRef.current);
       }
@@ -1884,7 +1894,7 @@ function FlowInner({
         edgeHydrationFrameRef.current = null;
       });
     }
-  }, [hydratedEdges, setEdges]);
+  }, [hydratedEdges, setEdges, resyncCount]);
 
   // Runs after the commit that hands the hydrated nodes to React Flow, whose
   // fitView then waits until those nodes are measured.

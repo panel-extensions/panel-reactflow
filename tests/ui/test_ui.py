@@ -1258,6 +1258,92 @@ def test_deletes_edge(page, key):
     expect(page.locator(".react-flow__edge")).to_have_count(0)
 
 
+def _make_read_only_in_python_only(flow):
+    # The page still treats the flow as editable, as it does when ``editable``
+    # is turned off while one of its edits is on the way to Python.
+    with param.discard_events(flow):
+        flow.editable = False
+
+
+def _record_refusals(flow):
+    refused = []
+    refuse = flow._refuse_msg
+
+    def record(msg, reason):
+        refuse(msg, reason)
+        refused.append(msg["type"])
+
+    flow._refuse_msg = record
+    return refused
+
+
+def test_refused_deletes_are_restored_in_the_browser(page):
+    flow = _make_flow()
+    serve_component(page, flow)
+    expect(page.locator(".react-flow__edge")).to_have_count(1)
+    refused = _record_refusals(flow)
+    _make_read_only_in_python_only(flow)
+
+    page.locator(".react-flow__edge-path").first.click(force=True)
+    page.keyboard.press("Delete")
+    wait_until(lambda: "edge_deleted" in refused, page)
+    expect(page.locator(".react-flow__edge")).to_have_count(1)
+
+    _node_locator(page, "Start").click(force=True)
+    page.keyboard.press("Delete")
+    wait_until(lambda: "node_deleted" in refused, page)
+    expect(_node_locator(page, "Start")).to_have_count(1)
+    expect(page.locator(".react-flow__edge")).to_have_count(1)
+    assert [node["id"] for node in flow.nodes] == ["n1", "n2"]
+    assert [edge["id"] for edge in flow.edges] == ["e1"]
+
+
+def test_refused_move_is_undone_in_the_browser(page):
+    flow = _make_flow()
+    serve_component(page, flow)
+    node = _node_locator(page, "Start")
+    expect(node).to_have_count(1)
+    transform = node.evaluate("el => el.style.transform")
+    refused = _record_refusals(flow)
+    _make_read_only_in_python_only(flow)
+
+    node.click(force=True)
+    for _ in range(5):
+        page.keyboard.press("ArrowRight")
+    page.locator(".react-flow > div > .react-flow").click(force=True)
+
+    wait_until(lambda: "node_moved" in refused, page)
+    wait_until(lambda: node.evaluate("el => el.style.transform") == transform, timeout=8000)
+    assert flow.nodes[0]["position"] == {"x": 0, "y": 0}
+
+
+def test_refused_edit_keeps_earlier_moves_and_patches(page):
+    flow = _make_flow()
+    serve_component(page, flow)
+    node = _node_locator(page, "Start")
+    expect(node).to_have_count(1)
+
+    node.click(force=True)
+    for _ in range(5):
+        page.keyboard.press("ArrowRight")
+    page.locator(".react-flow > div > .react-flow").click(force=True)
+    wait_until(lambda: flow.nodes[0]["position"]["x"] > 5, page)
+    moved = node.evaluate("el => el.style.transform")
+    flow.patch_edge_props("e1", {"label": "Patched"})
+    expect(_edge_label_locator(page, "Patched")).to_have_count(1)
+
+    refused = _record_refusals(flow)
+    _make_read_only_in_python_only(flow)
+    page.locator(".react-flow__edge-path").first.click(force=True)
+    page.keyboard.press("Delete")
+    wait_until(lambda: "edge_deleted" in refused, page)
+
+    expect(page.locator(".react-flow__edge")).to_have_count(1)
+    expect(_edge_label_locator(page, "Patched")).to_have_count(1)
+    expect(_edge_label_locator(page, "Edge A")).to_have_count(0)
+    assert node.evaluate("el => el.style.transform") == moved
+
+
 def test_python_remove_node_reindexes_views(page):
     nodes = [
         NodeSpec(
@@ -1356,6 +1442,9 @@ def test_node_toolbar_closes_when_editable_disabled(page):
     _node_locator(page, "Start").get_by_label("Show node toolbar").click()
     expect(page.locator(".jsoneditor:visible")).to_have_count(1)
     flow.editable = False
+    # Python also detaches the editor, so only the gear disappearing shows
+    # that the page applied ``editable=False``.
+    expect(page.locator(".rf-node-toolbar-button")).to_have_count(0)
     expect(page.locator(".jsoneditor:visible")).to_have_count(0)
     flow.editable = True
     expect(_node_locator(page, "Start").get_by_label("Show node toolbar")).to_have_count(1)

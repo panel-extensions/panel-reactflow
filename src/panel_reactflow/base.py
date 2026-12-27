@@ -590,6 +590,11 @@ class EdgeType:
 # Top-level node fields that are only serialized when set.
 _OPTIONAL_NODE_PROPS = ("parentId", "extent", "expandParent", "hidden", "zIndex")
 
+# Browser messages that change the graph, emit an edit event or build an
+# editor. The page only sends them while the flow is editable, but any client
+# connected to the document can send custom messages, so Python checks again.
+_EDIT_MESSAGES = frozenset({"drop", "sync", "node_moved", "edge_added", "node_deleted", "edge_deleted", "group_toggled", "editor_requested"})
+
 
 # Height of a group's header, kept clear of its children by ``group_nodes``.
 GROUP_HEADER_HEIGHT = 32
@@ -1956,6 +1961,10 @@ class ReactFlow(ReactComponent):
     _stylesheets = [DIST_PATH / "panel-reactflow.bundle.css", DIST_PATH / "css" / "reactflow.css"]
     _render_policy = "manual"
 
+    # The page only writes ``viewport`` back. Every other property is owned by
+    # Python, so a client changing e.g. ``editable`` or ``nodes`` is ignored.
+    _linked_properties = ("viewport",)
+
     def __init__(self, **params: Any):
         if "color_mode" not in params:
             params["color_mode"] = "dark" if pn.config.theme == "dark" else "light"
@@ -2016,6 +2025,7 @@ class ReactFlow(ReactComponent):
             ["editor_mode", "node_types", "edge_types", "node_editors", "edge_editors", "default_node_editor", "default_edge_editor"],
         )
         self.param.watch(self._update_selected_editor, ["selection", "editable"])
+        self.param.watch(self._on_editable_change, ["editable"])
         self.param.watch(self._clear_selection_if_unselectable, ["selectable"])
         self._on_graph_change()
 
@@ -2088,6 +2098,8 @@ class ReactFlow(ReactComponent):
         patch_fn = self.patch_node_data if kind == "node" else self.patch_edge_data
 
         def on_patch(patch: dict, *, remove: Sequence[str] | None = None) -> None:
+            if not self.editable:
+                return
             previous = self._patching_editor
             self._patching_editor = (kind, item_id)
             try:
@@ -2683,7 +2695,11 @@ class ReactFlow(ReactComponent):
         (the frontend sends ``editor_requested``), and in ``"side"`` mode the
         editor is rendered through ``_selected_editor`` instead.
         """
-        if self.editor_mode == "node":
+        if not self.editable:
+            # The page shows no editors on a read-only flow, and an attached
+            # editor's widgets could still be changed by a client.
+            node_ids = []
+        elif self.editor_mode == "node":
             node_ids = list(self._node_index)
         elif self.editor_mode == "toolbar":
             node_ids = [node_id for node_id in self._requested_node_editors if node_id in self._node_index]
@@ -2723,10 +2739,14 @@ class ReactFlow(ReactComponent):
             self._refresh_node_editor_views()
         self._update_selected_editor()
 
+    def _on_editable_change(self, *_: param.parameterized.Event) -> None:
+        self._refresh_node_editor_views()
+
     def _clear_selection_if_unselectable(self, *_: param.parameterized.Event) -> None:
         if self.selectable or self.selection == {"nodes": [], "edges": []}:
             return
-        self._handle_msg({"type": "selection_changed", "nodes": [], "edges": []})
+        with hold():
+            self._change_selection({"type": "selection_changed", "nodes": [], "edges": []})
 
     def _update_selected_editor(self, *events: tuple[param.parameterized.Event]) -> None:
         selected_nodes = self.selection.get("nodes", [])
@@ -3062,7 +3082,62 @@ class ReactFlow(ReactComponent):
         with hold():
             self._process_msg(msg)
 
+    def _refusal(self, msg: dict[str, Any]) -> str | None:
+        """Return why a browser message is not allowed, None if it is."""
+        msg_type = msg["type"]
+        if msg_type in _EDIT_MESSAGES and not self.editable:
+            return "the flow is not editable"
+        if msg_type == "edge_added" and not self.enable_connect:
+            return "connecting is disabled"
+        if msg_type in ("node_deleted", "edge_deleted") and not self.enable_delete:
+            return "deleting is disabled"
+        if msg_type == "sync" and not (self.enable_connect and self.enable_delete):
+            # A full graph payload can add edges and remove nodes and edges.
+            return "connecting or deleting is disabled"
+        if msg_type == "drop" and msg.get("drop_type") not in self.drop_types:
+            return f"drop type {msg.get('drop_type')!r} is not in drop_types"
+        return None
+
+    def _refuse_msg(self, msg: dict[str, Any], reason: str) -> None:
+        """Drop a browser message and undo what the page already applied."""
+        msg_type = msg["type"]
+        _LOGGER.warning("panel-reactflow ignored a %r message from the browser: %s", msg_type, reason)
+        if msg_type == "edge_added":
+            edge = msg.get("edge")
+            edge_id = edge.get("id") if isinstance(edge, dict) else None
+            # The page removes every edge with the rejected id, so an id
+            # Python already owns, or none at all, resyncs the graph instead.
+            if isinstance(edge_id, str) and edge_id not in self._edge_index:
+                self._send_msg({"type": "edge_rejected", "edge_id": edge_id, "reason": reason})
+            else:
+                self._resync_graph()
+        elif msg_type in ("sync", "node_moved", "node_deleted", "edge_deleted", "group_toggled"):
+            # The page may already show the change, e.g. when ``editable`` was
+            # turned off while the message was on its way.
+            self._resync_graph()
+
+    def _resync_graph(self) -> None:
+        """Make the page show Python's nodes and edges again.
+
+        Moves, selections and patches update ``nodes`` and ``edges`` in
+        place, so the copies the page last received can be out of date.
+        Fresh ones are pushed to the models without triggering the
+        parameters, then the page is told to hydrate from them.
+        """
+        msg = self._process_param_change({"nodes": self.nodes, "edges": self.edges})
+        for ref, (model, _) in self._models.copy().items():
+            self._apply_update({}, msg, model, ref)
+        self._send_msg({"type": "graph_resync"})
+
     def _process_msg(self, msg: dict[str, Any]) -> None:
+        if not isinstance(msg.get("type"), str):
+            return
+        if msg["type"] == "selection_changed" and not self.selectable:
+            return
+        reason = self._refusal(msg)
+        if reason is not None:
+            self._refuse_msg(msg, reason)
+            return
         match msg.get("type"):
             case "connection_validation_requested":
                 self._validate_connection_request(msg)
@@ -3094,11 +3169,7 @@ class ReactFlow(ReactComponent):
                     self._node_set_position(node, position)
                 self._emit("node_moved", msg)
             case "selection_changed":
-                node_ids = msg.get("nodes") or []
-                edge_ids = msg.get("edges") or []
-                self._apply_selection(node_ids, edge_ids)
-                self.selection = {"nodes": list(node_ids), "edges": list(edge_ids)}
-                self._emit("selection_changed", msg)
+                self._change_selection(msg)
             case "edge_added":
                 self._add_edge_from_browser(msg.get("edge"))
             case "node_deleted":
@@ -3173,6 +3244,13 @@ class ReactFlow(ReactComponent):
                 self._handle_client_error(msg)
             case _:
                 return
+
+    def _change_selection(self, msg: dict[str, Any]) -> None:
+        node_ids = msg.get("nodes") or []
+        edge_ids = msg.get("edges") or []
+        self._apply_selection(node_ids, edge_ids)
+        self.selection = {"nodes": list(node_ids), "edges": list(edge_ids)}
+        self._emit("selection_changed", msg)
 
     def _add_edge_from_browser(self, edge: Any) -> None:
         """Add an edge the user connected, or undo it in the browser.
