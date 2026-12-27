@@ -3,8 +3,9 @@
 import copy
 
 import pytest
+from bokeh.document import Document
 
-from panel_reactflow import ReactFlow
+from panel_reactflow import JsonEditor, ReactFlow
 
 DROP_TYPE = "application/x-test"
 
@@ -143,11 +144,12 @@ def test_connection_validation_is_answered_when_not_editable():
     assert msgs[0]["type"] == "connection_validation_result"
 
 
-def test_selection_is_ignored_when_not_selectable():
+@pytest.mark.parametrize("nodes", [["n1"], []])
+def test_selection_is_ignored_when_not_selectable(nodes):
     flow = _flow(selectable=False)
     events, _ = _record(flow)
 
-    flow._handle_msg({"type": "selection_changed", "nodes": ["n1"], "edges": []})
+    flow._handle_msg({"type": "selection_changed", "nodes": nodes, "edges": []})
 
     assert flow.selection == {"nodes": [], "edges": []}
     assert not any(node.get("selected") for node in flow.nodes)
@@ -186,3 +188,128 @@ def test_drop_of_undeclared_type_is_ignored(drop_type):
     flow._handle_msg({**EDIT_MESSAGES["drop"], "drop_type": drop_type})
 
     assert events == []
+
+
+def test_turning_selectable_off_clears_and_reports_the_selection():
+    flow = _flow()
+    flow._handle_msg({"type": "selection_changed", "nodes": ["n1"], "edges": []})
+    events, _ = _record(flow)
+
+    flow.selectable = False
+
+    assert flow.selection == {"nodes": [], "edges": []}
+    assert [event["type"] for event in events] == ["selection_changed"]
+
+
+@pytest.mark.parametrize("msg_type", [None, 123, ["drop"], {"a": 1}], ids=repr)
+def test_message_with_invalid_type_is_ignored(msg_type):
+    flow = _flow(editable=False)
+    before = _state(flow)
+    events, msgs = _record(flow)
+
+    flow._handle_msg({"type": msg_type, "node_id": "n1"})
+
+    assert _state(flow) == before
+    assert events == msgs == []
+
+
+@pytest.mark.parametrize("flag", ["enable_connect", "enable_delete"])
+def test_sync_is_ignored_when_connecting_or_deleting_is_disabled(flag):
+    flow = _flow(**{flag: False})
+    before = _state(flow)
+    events, msgs = _record(flow)
+
+    flow._handle_msg(
+        {
+            "type": "sync",
+            "nodes": [{"id": "n1", "position": {"x": 0, "y": 0}, "data": {}}, {"id": "n2", "position": {"x": 0, "y": 0}, "data": {}}],
+            "edges": [{"id": "e9", "source": "n2", "target": "n1"}],
+        }
+    )
+
+    assert _state(flow) == before
+    assert events == []
+    assert msgs == [{"type": "graph_resync"}]
+
+
+@pytest.mark.parametrize(
+    "edge",
+    [{"id": "e1", "source": "n2", "target": "n1"}, {"source": "n2", "target": "n1"}, {"id": 5, "source": "n2", "target": "n1"}, "e2"],
+    ids=["colliding-id", "missing-id", "non-string-id", "not-a-dict"],
+)
+def test_refused_edge_without_a_new_id_resyncs_the_graph(edge):
+    flow = _flow(editable=False)
+    events, msgs = _record(flow)
+
+    flow._handle_msg({"type": "edge_added", "edge": edge})
+
+    assert [edge["id"] for edge in flow.edges] == ["e1"]
+    assert events == []
+    assert msgs == [{"type": "graph_resync"}]
+
+
+@pytest.mark.parametrize(
+    "prop, value",
+    [
+        ("editable", True),
+        ("nodes", [{"id": "x", "position": {"x": 1, "y": 2}, "data": {"owner": "mallory"}}]),
+        ("edges", [{"id": "x", "source": "n1", "target": "n3"}]),
+        ("enable_connect", True),
+        ("enable_delete", True),
+        ("selectable", True),
+        ("drop_types", ["text/plain"]),
+        ("selection", {"nodes": ["n1"], "edges": []}),
+    ],
+)
+def test_client_property_changes_are_ignored(prop, value):
+    flow = _flow(editable=False, enable_connect=False, enable_delete=False, selectable=False)
+    before = getattr(flow, prop)
+    model = flow.get_root(Document())
+
+    setattr(model.data, prop, value)
+
+    assert getattr(flow, prop) == before
+
+
+def test_client_viewport_change_is_applied():
+    flow = _flow(editable=False)
+    model = flow.get_root(Document())
+
+    model.data.viewport = {"x": 5, "y": 6, "zoom": 2}
+
+    assert flow.viewport == {"x": 5, "y": 6, "zoom": 2}
+
+
+def test_resync_pushes_python_graph_to_the_page():
+    flow = _flow(enable_delete=False)
+    model = flow.get_root(Document())
+    flow._handle_msg({"type": "node_moved", "node_id": "n1", "position": {"x": 123, "y": 456}})
+    flow._handle_msg({"type": "selection_changed", "nodes": [], "edges": ["e1"]})
+    flow.patch_edge_data("e1", {"w": 99})
+    _, msgs = _record(flow)
+
+    flow._handle_msg(EDIT_MESSAGES["edge_deleted"])
+
+    assert msgs == [{"type": "graph_resync"}]
+    node = next(node for node in model.data.nodes if node["id"] == "n1")
+    assert node["position"] == {"x": 123, "y": 456}
+    assert model.data.edges[0]["data"] == {"w": 99}
+    assert model.data.edges[0]["selected"] is True
+
+
+@pytest.mark.parametrize("editor_mode", ["node", "toolbar"])
+def test_node_editors_are_detached_when_not_editable(editor_mode):
+    flow = _flow(editor_mode=editor_mode, default_node_editor=JsonEditor)
+    flow._handle_msg({"type": "editor_requested", "node_id": "n1"})
+    assert "n1" in flow._node_editor_ids
+    editor = flow._get_node_editor("n1")
+
+    flow.editable = False
+
+    assert flow._node_editor_ids == []
+    assert flow._node_editor_views == []
+    editor._on_patch({"owner": "mallory"})
+    assert flow.nodes[0]["data"] == {"owner": "alice"}
+
+    flow.editable = True
+    assert "n1" in flow._node_editor_ids
