@@ -26,6 +26,27 @@
     box-shadow: 0 0 0 1px rgba(38, 132, 255, 0.35);
 }
 
+/*
+ * React Flow puts a react-flow__node-<type> class on every node and styles its
+ * own input and output types (150px wide, padded, centred text). Node types
+ * declared under those names must lay out like any other type, so undo that
+ * chrome wherever the default chrome above is not applied. :where() keeps the
+ * specificity at one class, so user stylesheets still win.
+ */
+.react-flow__node-input:where(:not(.react-flow__node-default)),
+.react-flow__node-output:where(:not(.react-flow__node-default)) {
+    --xy-node-boxshadow-hover-default: none;
+    --xy-node-boxshadow-selected-default: none;
+    padding: 0;
+    width: auto;
+    border: none;
+    border-radius: 0;
+    background-color: transparent;
+    color: inherit;
+    font-size: inherit;
+    text-align: inherit;
+}
+
 .rf-node-content {
     padding: 8px 10px;
     min-width: 140px;
