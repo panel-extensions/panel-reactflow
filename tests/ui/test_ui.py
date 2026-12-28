@@ -1160,6 +1160,51 @@ def test_class_name_assignment_updates_ui(page):
     expect(_node_locator(page, "Start")).to_have_class(re.compile(r"custom-node"))
 
 
+# User stylesheets drop the default node chrome, which used to expose React
+# Flow's own styles for its input and output node types.
+@pytest.mark.parametrize(
+    "stylesheets",
+    [[], [".react-flow__node { border-radius: 12px; }", ".react-flow__handle { width: 12px; }"]],
+    ids=["default-chrome", "user-stylesheets"],
+)
+def test_node_types_named_like_react_flow_builtins_keep_their_layout(page, stylesheets):
+    type_names = ["custom", "input", "output", "default"]
+    flow = ReactFlow(
+        nodes=[
+            {
+                "id": name,
+                "type": name,
+                "label": name.title(),
+                "position": {"x": 0, "y": 150 * i},
+                "data": {},
+                "view": pn.pane.HTML("<div>Wide content</div>", width=320),
+            }
+            for i, name in enumerate(type_names)
+        ],
+        node_types={name: NodeType(type=name, inputs=["in"], outputs=["out"]) for name in type_names},
+        stylesheets=stylesheets,
+        width=900,
+        height=700,
+    )
+    serve_component(page, flow)
+
+    layout = {}
+    for name in type_names:
+        node = page.locator(f".react-flow__node[data-id='{name}']")
+        expect(node.locator(".rf-node-view-wrapper")).to_be_visible()
+        layout[name] = node.evaluate(
+            "el => { const s = getComputedStyle(el); return {width: el.offsetWidth, padding: s.padding, textAlign: s.textAlign, radius: s.borderRadius} }"
+        )
+
+    for name in ["input", "output", "default"]:
+        assert abs(layout[name]["width"] - layout["custom"]["width"]) <= 2, layout
+        assert layout[name]["width"] > 320, layout
+        assert layout[name]["padding"] == layout["custom"]["padding"], layout
+        assert layout[name]["textAlign"] != "center", layout
+        if stylesheets:
+            assert layout[name]["radius"] == "12px", layout
+
+
 def test_patch_props_moves_node(page):
     flow, _nodes, _edges = _instance_flow()
     serve_component(page, flow)
